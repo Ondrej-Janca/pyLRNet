@@ -1,0 +1,3 @@
+class PatternsData:
+    def __init__(self):
+        ...
