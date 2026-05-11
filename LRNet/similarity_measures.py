@@ -338,4 +338,3 @@ def co_occurrence_similarity(vec1, vec2) -> float:
     raise NotImplementedError
     #result = np.sum(np.minimum(vec1, vec2))  # Just matches between non-zero elements
     #return float(result)
-

@@ -1,7 +1,40 @@
 import numpy as np
-from pathlib import Path
-from LRNet.io.DataLoader import DataLoader
 import inspect
+import LRNet.similarity_measures as measures
+from pathlib import Path
+from typing import Optional
+from numba import njit, prange
+from numba.typed import List
+from LRNet.io.data_loader import DataLoader
+
+# parallel nearest neighbors search function (must be a function, not a method!)
+@njit(parallel=True)
+def find_neighbors_parallel(similarity_matrix, local_degree, local_representativeness,
+                            minimum_nearest_neighbors=2, gamma=1.0):
+    n = similarity_matrix.shape[0]
+    result = List()
+    for _ in range(n):
+        result.append(List.empty_list(np.int64))
+
+    for i in prange(n):
+        # skip outliers (no similar neighbors or not significant to others)
+        if local_degree[i] <= 0 or local_representativeness[i] <= 0:
+            continue
+
+        k = int(round(local_representativeness[i] * local_degree[i] * gamma))
+        k = max(k, minimum_nearest_neighbors)
+        k = min(k, int(local_degree[i]))
+
+        sim_row = similarity_matrix[i]
+        top_k_indices = np.argsort(sim_row)[-k:][::-1]
+
+        temp_list = List()
+        for x in top_k_indices:
+            temp_list.append(x)
+        result[i] = temp_list
+
+    return result
+
 
 class LRNet:
     """
@@ -40,7 +73,9 @@ class LRNet:
                     ValueError: If an unknown similarity measure name is provided.
         """
     def __init__(self):
+        self.datafile_path: Optional[Path] = None
         self.data_frame = None
+        self.label_data = None
         self.numeric_data = None
         self.data_column_names = None
         self.network = None
@@ -93,6 +128,8 @@ class LRNet:
 
     def load_data(self, file_path: str | Path,
                   sheet_index: int = None,
+                  label_columns: list[str | int] | None = None,
+                  numeric_columns: list[str | int] | None = None,
                   scale_data = False,
                   normalize_data = False,
                   impute_missing: bool = False,
@@ -100,26 +137,32 @@ class LRNet:
         """
         Loads a dataset from a CSV or Excel file and stores:
 
-        - self.data_frame: the full original DataFrame (including all columns)
-        - self.numeric_data: a NumPy ndarray with numeric-only values, optionally imputed
+        - self.data_frame: the full original DataFrame (all columns)
+        - self.label_data: DataFrame of label columns only (empty if none declared)
+        - self.numeric_data: NumPy ndarray with numeric-only values, optionally imputed
         - self.data_column_names: list of column names used in numeric_data
 
-        The first row is interpreted as the header.
-        If the first column is named 'index', it is set as the DataFrame index (and cast to int if possible).
+        Label columns must be declared explicitly via label_columns. All other columns are
+        expected to be numeric; non-numeric, non-NaN values raise a ValueError with the
+        offending row and column.
 
         Parameters:
-            file_path (str): Path to the dataset file (.csv or .xlsx).
-            scale_data (bool): Scaling of each parameter to the interval [0; 1].
-            normalize_data (bool): Normalization strategy: division by maximum.
-            sheet_index (int): Sheet index to read in Excel files. Default is None (first sheet).
-            impute_missing (bool): If True, missing values in numeric columns will be filled.
-            imputation_strategy (str): One of 'mean', 'median', or 'zero'. Strategy for filling missing values.
-            verbose (bool): If True, prints details about dropped columns and imputation.
+            file_path: Path to the dataset file (.csv or .xlsx).
+            sheet_index: Sheet index for Excel files.
+            label_columns: Column names to treat as labels (excluded from numeric data).
+            scale_data: Rescale each numeric feature to [0, 1].
+            normalize_data: Divide each row vector by its maximum.
+            impute_missing: If True, fill NaNs in numeric columns.
+            imputation_strategy: 'mean', 'median', or 'zero'.
         """
         (self.data_frame,
+         self.label_data,
          self.numeric_data,
-         self.data_column_names) = DataLoader.load_data(
-            file_path=file_path, sheet_index=sheet_index, scale_data=scale_data, normalize_data=normalize_data,
+         self.data_column_names,
+         self.datafile_path) = DataLoader.load_data(
+            file_path=file_path, sheet_index=sheet_index,
+            label_columns=label_columns, numeric_columns=numeric_columns,
+            scale_data=scale_data, normalize_data=normalize_data,
             impute_missing=impute_missing, imputation_strategy=imputation_strategy)
 
     def calculate_similarity(self, measure="gaussian", exclude_self_similarity=True, **kwargs):
@@ -143,51 +186,38 @@ class LRNet:
         :param exclude_self_similarity: set False to include self-similarity of nodes.
         :param kwargs: sigma (gaussian), strict (improved_sqrt_cosine, jaccard).
         """
-        fn_name = f"[{self.__name__}.{inspect.currentframe().f_code.co_name}] "
+        fn_name = f"[{self.__class__.__name__}.{inspect.currentframe().f_code.co_name}] "
 
         if self.numeric_data is None:
             raise RuntimeError(f"{fn_name}To calculate similarity matrix, you must first load data.")
 
         match measure.lower():
             case "gaussian":
-                from similarity_measures import GaussianKernel
-                self.similarity_matrix = GaussianKernel.calculate(self.numeric_data, **kwargs)
+                self.similarity_matrix = measures.GaussianKernel.calculate(self.numeric_data, **kwargs)
             case "cosine":
-                from similarity_measures import CosineSimilarity
-                self.similarity_matrix = CosineSimilarity.calculate(self.numeric_data)
+                self.similarity_matrix = measures.CosineSimilarity.calculate(self.numeric_data)
             case "improved_sqrt_cosine":
-                from similarity_measures import ImprovedSqrtCosineSimilarity
-                self.similarity_matrix = ImprovedSqrtCosineSimilarity.calculate(self.numeric_data, **kwargs)
+                self.similarity_matrix = measures.ImprovedSqrtCosineSimilarity.calculate(self.numeric_data, **kwargs)
             case "balanced":
-                from similarity_measures import BalancedSimilarity
-                self.similarity_matrix = BalancedSimilarity.calculate(self.numeric_data)
+                self.similarity_matrix = measures.BalancedSimilarity.calculate(self.numeric_data)
             case "jaccard":
-                from similarity_measures import JaccardSimilarity
-                self.similarity_matrix = JaccardSimilarity.calculate(self.numeric_data, **kwargs)
+                self.similarity_matrix = measures.JaccardSimilarity.calculate(self.numeric_data, **kwargs)
             case "tanimoto":
-                from similarity_measures import TanimotoSimilarity
-                self.similarity_matrix = TanimotoSimilarity.calculate(self.numeric_data)
+                self.similarity_matrix = measures.TanimotoSimilarity.calculate(self.numeric_data)
             case "gower":
-                from similarity_measures import GowerSimilarity
-                self.similarity_matrix = GowerSimilarity.calculate(self.numeric_data)
+                self.similarity_matrix = measures.GowerSimilarity.calculate(self.numeric_data)
             case "pearson":
-                from similarity_measures import PearsonCorrelation
-                self.similarity_matrix = PearsonCorrelation.calculate(self.numeric_data)
+                self.similarity_matrix = measures.PearsonCorrelation.calculate(self.numeric_data)
             case "positive_pearson":
-                from similarity_measures import PositivePearsonCorrelation
-                self.similarity_matrix = PositivePearsonCorrelation.calculate(self.numeric_data)
+                self.similarity_matrix = measures.PositivePearsonCorrelation.calculate(self.numeric_data)
             case "reverse_positive_pearson":
-                from similarity_measures import ReversePositivePearsonCorrelation
-                self.similarity_matrix = ReversePositivePearsonCorrelation.calculate(self.numeric_data)
+                self.similarity_matrix = measures.ReversePositivePearsonCorrelation.calculate(self.numeric_data)
             case "spearman":
-                from similarity_measures import SpearmanCorrelation
-                self.similarity_matrix = SpearmanCorrelation.calculate(self.numeric_data)
+                self.similarity_matrix = measures.SpearmanCorrelation.calculate(self.numeric_data)
             case "positive_spearman":
-                from similarity_measures import PositiveSpearmanCorrelation
-                self.similarity_matrix = PositiveSpearmanCorrelation.calculate(self.numeric_data)
+                self.similarity_matrix = measures.PositiveSpearmanCorrelation.calculate(self.numeric_data)
             case "reverse_positive_spearman":
-                from similarity_measures import ReversePositiveSpearmanCorrelation
-                self.similarity_matrix = ReversePositiveSpearmanCorrelation.calculate(self.numeric_data)
+                self.similarity_matrix = measures.ReversePositiveSpearmanCorrelation.calculate(self.numeric_data)
             case _:
                 raise ValueError(f"{fn_name}Unknown similarity measure: {measure}")
 
@@ -224,8 +254,19 @@ class LRNet:
 
         return local_degree, local_representativeness
 
-    def _find_representative_neighbors(self, local_degree, local_representativeness, minimum_nearest_neighbors=2):
+    def _find_representative_neighbors(self, local_degree, local_representativeness,
+                                       minimum_nearest_neighbors=2, gamma=1.0):
         n = self.similarity_matrix.shape[0]
+        # decide if parallelism will be used (n >= 500)
+        if n >= 500:
+            typed_list_result = find_neighbors_parallel(
+                similarity_matrix=self.similarity_matrix,
+                local_degree=local_degree,
+                local_representativeness=local_representativeness,
+                minimum_nearest_neighbors=minimum_nearest_neighbors,
+                gamma=gamma)
+            return [list(inner) for inner in typed_list_result] # cast to python list[list[int]]
+
         representative_neighbors = [[] for _ in range(n)]
 
         for i in range(n):
@@ -233,13 +274,13 @@ class LRNet:
             if local_degree[i] <= 0 or local_representativeness[i] <= 0:
                 continue
 
-            k = int(round(local_representativeness[i] * local_degree[i]))
+            k = int(round(local_representativeness[i] * local_degree[i] * gamma))
             k = max(k, minimum_nearest_neighbors)
+            k = min(k, int(local_degree[i]))
 
             similarity_row = self.similarity_matrix[i]
             top_k_unsorted = np.argpartition(similarity_row, -k)[-k:]  # get only k largest elements (unsorted)
-            # get indices of k most similar nodes (sorted by descending similarity)
-            top_k_indices = top_k_unsorted[np.argsort(similarity_row[top_k_unsorted])[::-1]]
+            top_k_indices = top_k_unsorted[np.argsort(similarity_row[top_k_unsorted])[::-1]] # get indices of k most similar nodes (sorted by descending similarity)
             representative_neighbors[i] = [int(idx) for idx in top_k_indices] # cast to python int
 
         return representative_neighbors
@@ -258,16 +299,31 @@ class LRNet:
                     continue  # Skip self-loops
                 a, b = min(i, j), max(i, j)  # Ensure undirected edge format
                 if (a, b) not in edges:
-                    weight = self.similarity_matrix[a, b]
+                    weight = float(self.similarity_matrix[a, b])
                     edges[(a, b)] = weight
         return [(i, j, weight) for (i, j), weight in edges.items()]
 
-    def execute(self, similarity_threshold=0):
+    def execute(self, s_min: float = 0, k_min: int = 2, gamma: float = 1.0):
         self.__local_significance = self._calculate_local_significance()
         self.__local_degree, self.__local_representativeness = self._calculate_local_representativeness(
             self.__local_significance,
-            threshold=similarity_threshold)
+            threshold=s_min)
         self.__representative_neighbors = self._find_representative_neighbors(
             self.__local_degree,
-            self.__local_representativeness)
+            self.__local_representativeness,
+            minimum_nearest_neighbors=k_min,
+            gamma=gamma)
         self.__edges = self._construct_edges(self.__representative_neighbors)
+
+    def run(self,
+            datafile_path: str | Path,
+            load_impute_missing=True,
+            load_imputation_strategy="mean",
+            similarity_measure='gaussian'
+            ):
+        datafile_path = Path(datafile_path)
+        self.load_data(file_path=datafile_path,
+                       impute_missing=load_impute_missing,
+                       imputation_strategy=load_imputation_strategy)
+        self.calculate_similarity(measure=similarity_measure)
+        self.execute()

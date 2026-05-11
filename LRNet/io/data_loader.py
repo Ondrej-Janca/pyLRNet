@@ -1,3 +1,5 @@
+from typing import Any
+
 import pandas as pd
 import numpy as np
 import re
@@ -8,38 +10,51 @@ from os import path
 from io import StringIO
 from pathlib import Path
 
+from numpy import ndarray
+from pandas import DataFrame
+
 logger = logging.getLogger(__name__)
+
+_NAN_LIKE_STRINGS = frozenset({"", "na", "NA", "n/a", "N/A"})
 
 class DataLoader:
 
     @classmethod
     def load_data(cls, file_path: str | Path, sheet_index: int = None,
+                  label_columns: list[str | int] | None = None,
+                  numeric_columns: list[str | int] | None = None,
                   scale_data: bool = False, normalize_data: bool = False,
                   impute_missing: bool = False, imputation_strategy: str = "mean"
-                  ) -> tuple[pd.DataFrame, np.ndarray, list[str]]:
+                  ) -> tuple[DataFrame, DataFrame, ndarray, list[Any], Path]:
         """
         Loads a dataset and returns:
             - the full original DataFrame
+            - a DataFrame of label columns only (empty DataFrame if none declared)
             - a numeric-only NumPy ndarray (cleaned and optionally imputed)
             - a list of column names used in the numeric ndarray
+            - Path to the original data file
 
         If the first column is named 'index', it is set as the DataFrame index.
-        Optional features:
-            - imputation of missing values (impute_missing=True and select an imputation strategy (mean, median or zero)
-            - rescaling features in numerical data to [0, 1]
-            - normalizing row vectors in numerical data to have a unit Euclidean norm of 1.
+        Provide either label_columns or numeric_columns, not both.
+            label_columns: explicitly marks columns as labels; everything else is numeric.
+            numeric_columns: explicitly marks columns as numeric; everything else is a label.
+        The 'class' column at position 1 is always treated as a label when using label_columns.
+
+        NaN-like strings accepted as missing: '', 'na', 'NA', 'n/a', 'N/A'.
 
         Parameters:
             file_path: Path to CSV or XLSX file
             sheet_index: Sheet index for XLSX
+            label_columns: Columns to treat as labels (mutually exclusive with numeric_columns)
+            numeric_columns: Columns to use for calculation; all others become labels
+                             (mutually exclusive with label_columns)
             scale_data: Rescale numerical data features to [0, 1]
             normalize_data: Normalize numerical data row vectors to have a unit Euclidean norm of 1
             impute_missing: If True, replaces NaNs in numeric columns
             imputation_strategy: Imputation method: 'mean', 'median', or 'zero'
-            verbose: If True, prints detailed information to the console
 
         Returns:
-            (full_df, numeric_array, used_column_names)
+            (full_df, label_df, numeric_array, numeric_column_names, file_path)
         """
         fn_name = f"[{cls.__name__}.{inspect.currentframe().f_code.co_name}] "
         file_path = Path(file_path)
@@ -59,12 +74,35 @@ class DataLoader:
         if df.empty:
             raise ValueError(f"{fn_name}The input file contains no data.")
 
-        numeric_df = df.select_dtypes(include=["number"])
-        used_columns = list(numeric_df.columns)
+        if label_columns and numeric_columns:
+            raise ValueError(
+                f"{fn_name}label_columns and numeric_columns are mutually exclusive. Provide one or the other."
+            )
 
-        dropped = set(df.columns) - set(used_columns)
-        if dropped:
-            logger.info(f"{fn_name}Dropped non-numeric columns: {', '.join(sorted(dropped))}")
+        if numeric_columns is not None:
+            num_cols = DataLoader._resolve_column_refs(list(numeric_columns), df.columns, fn_name, "Numeric")
+            unknown = [c for c in num_cols if c not in df.columns]
+            if unknown:
+                raise ValueError(f"{fn_name}Numeric column(s) not found in file: {', '.join(str(c) for c in unknown)}")
+            label_cols = [c for c in df.columns if c not in num_cols]
+            non_label_cols = num_cols
+        else:
+            label_cols = DataLoader._resolve_column_refs(
+                list(label_columns) if label_columns else [], df.columns, fn_name, "Label"
+            )
+            if len(df.columns) >= 2 and df.columns[1] == "class" and "class" not in label_cols:
+                label_cols.append("class")
+                logger.info(f"{fn_name}Column 'class' auto-detected at position 1 and added to label columns.")
+            unknown = [c for c in label_cols if c not in df.columns]
+            if unknown:
+                raise ValueError(f"{fn_name}Label column(s) not found in file: {', '.join(str(c) for c in unknown)}")
+            non_label_cols = [c for c in df.columns if c not in label_cols]
+
+        label_df = df[label_cols].copy() if label_cols else pd.DataFrame(index=df.index)
+        DataLoader._validate_non_label_columns(df[non_label_cols], fn_name)
+
+        numeric_df = df[non_label_cols].select_dtypes(include=["number"])
+        used_columns = list(numeric_df.columns)
 
         if numeric_df.empty:
             raise ValueError(f"{fn_name}No numeric columns found in the input file.")
@@ -91,7 +129,44 @@ class DataLoader:
             logger.info(f"{fn_name}Normalized rows to unit length.")
 
         numeric_array = numeric_df.to_numpy()
-        return df, numeric_array, used_columns
+        return df, label_df, numeric_array, used_columns, file_path
+
+    @staticmethod
+    def _resolve_column_refs(refs: list[str | int], columns: pd.Index,
+                             fn_name: str = "", label: str = "") -> list[str]:
+        """Resolves a mixed list of column names and integer indexes to a list of column names."""
+        resolved = []
+        for item in refs:
+            if isinstance(item, int):
+                if item < 0 or item >= len(columns):
+                    raise ValueError(
+                        f"{fn_name}{label} column index {item} is out of range "
+                        f"(file has {len(columns)} columns)."
+                    )
+                resolved.append(columns[item])
+            else:
+                resolved.append(item)
+        return resolved
+
+    @staticmethod
+    def _validate_non_label_columns(df: pd.DataFrame, fn_name: str = "") -> None:
+        errors = []
+        for col in df.columns:
+            for row_label, val in df[col].items():
+                if pd.isna(val):
+                    continue
+                if isinstance(val, str) and val.strip() in _NAN_LIKE_STRINGS:
+                    continue
+                try:
+                    float(str(val))
+                except (ValueError, TypeError):
+                    errors.append((row_label, col, val))
+        if errors:
+            lines = [f"  Row {r}, column '{c}': '{v}'" for r, c, v in errors]
+            raise ValueError(
+                f"{fn_name}Non-numeric, non-NaN value(s) found in non-label columns:\n"
+                + "\n".join(lines)
+            )
 
     @staticmethod
     def _load_from_csv(file_path: str | Path) -> pd.DataFrame:

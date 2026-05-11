@@ -33,7 +33,3 @@ class OptimumParametersData:
 
     def get_best_silhouette_score(self) -> MaxValue:
         return self.__get_max_value('SILHOUETTE_SCORE')
-
-
-
-
